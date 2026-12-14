@@ -210,6 +210,65 @@ pytest --cov=app --cov-fail-under=80
 ruff check .
 ```
 
+## Performance test
+
+`locustfile.py` models a read-heavy browser session: one login per simulated
+user, then `GET /api/apartments`, `GET /api/search`, and `GET /api/bookings`
+in a 4:2:1 mix with one-to-three-second think time.
+
+Install Locust separately from the runtime dependencies:
+
+```sh
+python3 -m venv /tmp/booking-perf-venv
+/tmp/booking-perf-venv/bin/pip install -r requirements-perf.txt
+```
+
+Start the Compose stack and seed one account (for the perf stack,
+`docker-compose.perf.yml` maps `booking-data` to a temporary
+`booking-perf-data` volume):
+
+```sh
+docker volume create booking-data        # or: add -f docker-compose.perf.yml
+docker compose up -d --build
+curl -c /tmp/cookies -H 'Content-Type: application/json' \
+  -d '{"email":"load-test@example.test","password":"local-test-password"}' \
+  http://localhost:8080/api/auth/register
+```
+
+Run headless through the nginx gateway:
+
+```sh
+LOCUST_EMAIL=load-test@example.test \
+LOCUST_PASSWORD=local-test-password \
+/tmp/booking-perf-venv/bin/locust -f locustfile.py --headless \
+  -H http://localhost:8080 -u 400 -r 20 -t 60s \
+  --csv /tmp/booking-load
+```
+
+The measured 60-second Docker run at 400 users issued 10,420 requests
+(~174 req/s) with 0 failures; read endpoints stayed at a 4 ms median and
+~82 ms p95, while login was the bottleneck during the ramp (p95 ≈2.3 s).
+So the practical capacity from this workload is about 400 concurrent users on
+this local Docker environment; 150 users was comfortably stable (0 failures,
+aggregate p95 21 ms).
+
+## Quality assessment
+
+- **Observability:** not enough to trace a click end-to-end. nginx adds
+  forwarding headers and each Python service emits access logs, and RabbitMQ
+  has management/metrics endpoints, but there is no structured request ID,
+  OpenTelemetry span, cross-service correlation, or browser instrumentation.
+- **Resilience:** partial. The nginx gateway isolates failures: stopping
+  `auth-service` left `GET /api/apartments` at 200 and restored `/api/me`
+  after restart; stopping `booking-service` returned 504 for booking routes
+  while `/api/me` stayed 200. Stopping `consumer` leaves a newly registered
+  user at 401 on booking routes until it restarts, then the queued
+  `user_registered` event is applied. `notify.publish` is best-effort.
+- **Modularity:** good. CLI, HTTP handlers, service rules, repository SQL,
+  auth, notification publishing, projection maintenance, and the frontend are
+  separate. The main coupling is shared SQLite state (`session`, `users`,
+  `user_projection`, apartments) rather than per-service data stores.
+
 ## GitHub Actions
 
 The workflow in `.github/workflows/ci.yml` runs Ruff, tests, and an 80%

@@ -16,8 +16,12 @@ services:
     environment:
       PORT: "8000"
       BOOKING_DB: /data/booking.db
+      RABBITMQ_HOST: rabbitmq
     volumes:
       - booking-data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
 
   booking-service:
     image: booking-backend
