@@ -6,10 +6,8 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from mimetypes import guess_type
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
-from app import auth, db, notify
-from app.errors import BookingError
+from app import auth, notify
 from app.repository import ApartmentRepository
 from app.services import ApartmentService, BookingService
 

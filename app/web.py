@@ -3,7 +3,7 @@ from __future__ import annotations
 from urllib.parse import parse_qs, urlparse
 
 from app import db
-from app.api import ApiHandler, make_server, run
+from app.api import ApiHandler, run
 from app.errors import BookingError
 
 PUBLIC_PATHS = {"/api/health", "/api/auth/register", "/api/auth/login"}

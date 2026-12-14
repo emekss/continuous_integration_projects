@@ -6,9 +6,10 @@ import urllib.request
 import pytest
 
 from app import db, projection
+from app.api import make_server
 from app.auth_service import AuthHandler
 from app.booking_service import BookingApiHandler
-from app.web import WebHandler, make_server
+from app.web import WebHandler
 
 
 def start_server(handler, tmp_path, monkeypatch):
