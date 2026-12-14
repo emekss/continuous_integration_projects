@@ -42,32 +42,116 @@ BOOKING_DB=/tmp/test.db python booking.py apartment list
 
 ## Web app
 
-The same data is also available through a small web UI built on the standard
-library `http.server` — no extra dependencies:
+The backend is a small stdlib `http.server` JSON API (`python -m app.web`,
+port 8000 by default, override with `PORT`). The frontend is a React app in
+`frontend/` built with Vite.
+
+API endpoints: `GET/POST /api/apartments`, `DELETE /api/apartments/{id}`,
+`GET/POST /api/bookings`, `DELETE /api/bookings/{id}`,
+`GET /api/search?date_from&date_to`, `GET /api/health`.
+
+### Authentication
+
+Email + password auth is built in — no dependencies. Passwords are hashed
+with PBKDF2 (`hashlib.pbkdf2_hmac`, per-user salt), sessions are opaque
+tokens stored in SQLite and sent as an HttpOnly `booking_session` cookie.
+
+- `POST /api/auth/register` `{email, password}` — creates the account and
+  signs you in
+- `POST /api/auth/login` `{email, password}` — sets the session cookie
+- `POST /api/auth/logout` — clears the session
+- `GET /api/me` — current user, 401 when signed out
+
+All other `/api` endpoints return 401 without a session; the React app
+redirects to `/login` when unauthenticated.
+
+### Frontend development
 
 ```sh
-python -m app.web
+cd frontend
+npm install
+npm run dev
 ```
 
-Then open http://localhost:8000 — you can add/remove apartments, create and
-cancel bookings, and search availability. Set `PORT` to listen elsewhere:
+Vite serves the UI on http://localhost:5173 and proxies `/api` to the backend
+on port 8080 — start both for development (e.g.
+`PORT=8080 python -m app.web`, or the Docker container mapped with
+`-p 8080:8000`). Override the proxy target with `BOOKING_API_URL`:
 
 ```sh
-PORT=3000 python -m app.web
+BOOKING_API_URL=http://localhost:8000 npm run dev
+```
+
+For a production-style local run, build the frontend and let the Python
+server serve it on port 8000:
+
+```sh
+cd frontend && npm run build && cd ..
+python -m app.web
 ```
 
 ## Docker
 
+### Full stack with nginx gateway (recommended)
+
 ```sh
-docker build -t apartment-booking .
-docker run --rm -p 8000:8000 -v booking-data:/data apartment-booking
+docker volume create booking-data   # first run only
+docker compose up --build
 ```
 
-Then open http://localhost:8000. The web server listens on `PORT` (default
-8000) and stores the SQLite file at `/data/booking.db` in the `booking-data`
-volume, so records survive when the container exits or the image is rebuilt.
-The image runs as UID 10001 and does not include the repository's local
-`booking.db`.
+Then open http://localhost:8080. The stack is microservice-based:
+
+```
+browser ──► nginx :80 (serves React build)
+              ├── /api/auth/*, /api/me → auth-service :8000
+              ├── /api/*               → booking-service :8000 ──► RabbitMQ
+              └──                        (consumer worker)         ▲
+                     both services share booking-data (/data/booking.db)
+```
+
+The **auth-service** handles register/login/logout/me; the
+**booking-service** handles apartments, bookings and search — the frontend
+only ever talks to the nginx gateway. SQLite persists in the external
+`booking-data` volume — `docker compose down` never deletes it.
+
+Data replication via the message queue: auth-service owns the `users`
+table and publishes `user_registered` events on registration. The consumer
+worker maintains a `user_projection` table — the booking service's local
+copy of user data — and backfills it from `users` on startup. The booking
+service resolves sessions and apartment owner emails by joining its own
+projection, never reading the auth-owned table directly. Each new
+apartment records its creator in `apartment.owner_id`, and `GET
+/api/apartments` returns an `owner` field with the owner's email.
+
+The RabbitMQ management console is at http://localhost:15672
+(`guest`/`guest`).
+
+### Notifications
+
+When a signed-in user adds or deletes an apartment, the backend publishes a
+`booking_events` message to RabbitMQ. The consumer service receives it and
+"notifies the user" by logging:
+
+```sh
+docker compose logs -f consumer
+# Notification to you@example.com: apartment_added — Sunny Studio
+```
+
+Set `RABBITMQ_HOST`/`RABBITMQ_QUEUE` to point elsewhere; without a broker the
+API still works — notifications are best-effort.
+
+### Single container
+
+The backend image can also run standalone — it bundles the built frontend
+and serves UI + API on `PORT`:
+
+```sh
+docker build -t apartment-booking .
+docker run --rm -p 8080:8000 -v booking-data:/data apartment-booking
+```
+
+Then open http://localhost:8080. The image runs as UID 10001 and does not
+include the repository's local `booking.db`.
 
 The CLI still works inside the image by overriding the default command:
 
@@ -125,6 +209,65 @@ SQLite (app/db.py, booking.db)
 pytest --cov=app --cov-fail-under=80
 ruff check .
 ```
+
+## Performance test
+
+`locustfile.py` models a read-heavy browser session: one login per simulated
+user, then `GET /api/apartments`, `GET /api/search`, and `GET /api/bookings`
+in a 4:2:1 mix with one-to-three-second think time.
+
+Install Locust separately from the runtime dependencies:
+
+```sh
+python3 -m venv /tmp/booking-perf-venv
+/tmp/booking-perf-venv/bin/pip install -r requirements-perf.txt
+```
+
+Start the Compose stack and seed one account (for the perf stack,
+`docker-compose.perf.yml` maps `booking-data` to a temporary
+`booking-perf-data` volume):
+
+```sh
+docker volume create booking-data        # or: add -f docker-compose.perf.yml
+docker compose up -d --build
+curl -c /tmp/cookies -H 'Content-Type: application/json' \
+  -d '{"email":"load-test@example.test","password":"local-test-password"}' \
+  http://localhost:8080/api/auth/register
+```
+
+Run headless through the nginx gateway:
+
+```sh
+LOCUST_EMAIL=load-test@example.test \
+LOCUST_PASSWORD=local-test-password \
+/tmp/booking-perf-venv/bin/locust -f locustfile.py --headless \
+  -H http://localhost:8080 -u 400 -r 20 -t 60s \
+  --csv /tmp/booking-load
+```
+
+The measured 60-second Docker run at 400 users issued 10,420 requests
+(~174 req/s) with 0 failures; read endpoints stayed at a 4 ms median and
+~82 ms p95, while login was the bottleneck during the ramp (p95 ≈2.3 s).
+So the practical capacity from this workload is about 400 concurrent users on
+this local Docker environment; 150 users was comfortably stable (0 failures,
+aggregate p95 21 ms).
+
+## Quality assessment
+
+- **Observability:** not enough to trace a click end-to-end. nginx adds
+  forwarding headers and each Python service emits access logs, and RabbitMQ
+  has management/metrics endpoints, but there is no structured request ID,
+  OpenTelemetry span, cross-service correlation, or browser instrumentation.
+- **Resilience:** partial. The nginx gateway isolates failures: stopping
+  `auth-service` left `GET /api/apartments` at 200 and restored `/api/me`
+  after restart; stopping `booking-service` returned 504 for booking routes
+  while `/api/me` stayed 200. Stopping `consumer` leaves a newly registered
+  user at 401 on booking routes until it restarts, then the queued
+  `user_registered` event is applied. `notify.publish` is best-effort.
+- **Modularity:** good. CLI, HTTP handlers, service rules, repository SQL,
+  auth, notification publishing, projection maintenance, and the frontend are
+  separate. The main coupling is shared SQLite state (`session`, `users`,
+  `user_projection`, apartments) rather than per-service data stores.
 
 ## GitHub Actions
 
